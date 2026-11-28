@@ -65,13 +65,13 @@ namespace osu.Framework.Android
         protected override void OnStop()
         {
             base.OnStop();
-            Bass.Pause();
+            //Bass.Pause();
         }
 
         protected override void OnRestart()
         {
             base.OnRestart();
-            Bass.Start();
+            //Bass.Start();
         }
 		
 		#region Activity result handling
