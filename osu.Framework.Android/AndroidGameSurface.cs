@@ -49,13 +49,13 @@ namespace osu.Framework.Android
         protected override void HandlePause()
         {
             base.HandlePause();
-            isSurfaceReady = false;
+            //isSurfaceReady = false;
         }
 
         protected override void HandleResume()
         {
             base.HandleResume();
-            isSurfaceReady = true;
+            //isSurfaceReady = true;
         }
 
         public override WindowInsets? OnApplyWindowInsets(View? view, WindowInsets? insets)
