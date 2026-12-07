@@ -63,13 +63,7 @@ namespace osu.Framework.Graphics.Video
         /// <summary>
         /// The current state of the decoding process.
         /// </summary>
-        public DecoderState State
-        {
-            get => state;
-            private set => state = value;
-        }
-
-        private volatile DecoderState state;
+        public DecoderState State { get; private set; }
 
         /// <summary>
         /// Determines which hardware acceleration device(s) should be used.
@@ -87,7 +81,7 @@ namespace osu.Framework.Graphics.Video
         private avio_alloc_context_seek seekCallback;
 
         private bool inputOpened;
-        private volatile bool isDisposed;
+        private bool isDisposed;
         private bool hwDecodingAllowed = true;
         private Stream videoStream;
 
@@ -107,24 +101,6 @@ namespace osu.Framework.Graphics.Video
         private readonly ConcurrentQueue<Action> decoderCommands;
 
         private readonly ConcurrentQueue<Texture> availableTextures;
-
-        private const int io_buffer_size = 64 * 1024;
-        private const int max_pending_frames = 3;
-        private const int wait_timeout_ms = 50;
-
-        // Number of frames currently sitting in `decodedFrames`. Tracked separately because
-        // `ConcurrentQueue<T>.Count` takes locks and is read on every decoding loop iteration.
-        private int pendingFrameCount;
-
-        // Only the most recent seek target is kept, so scrubbing quickly through a long video
-        // never queues up a series of expensive (and immediately outdated) seeks.
-        private readonly object seekLock = new object();
-        private double pendingSeekTime;
-        private int seekRequested;
-
-        // Signalled whenever the decoding thread may have work to do
-        // (seek requested, buffer space freed, cancellation requested).
-        private readonly AutoResetEvent workAvailable = new AutoResetEvent(false);
 
         private ObjectHandle<VideoDecoder> handle;
 
@@ -181,17 +157,13 @@ namespace osu.Framework.Graphics.Video
             if (!CanSeek)
                 throw new InvalidOperationException("This decoder cannot seek because the underlying stream used to decode the video does not support seeking.");
 
-            if (isDisposed)
-                return;
-
-            lock (seekLock)
+            decoderCommands.Enqueue(() =>
             {
-                pendingSeekTime = targetTimestamp;
-                Volatile.Write(ref seekRequested, 1);
-            }
-
-            // Wake the decoding thread in case it is idling at the end of the stream or waiting for buffer space.
-            signalWorkAvailable();
+                ffmpeg.avcodec_flush_buffers(codecContext);
+                ffmpeg.av_seek_frame(formatContext, stream->index, (long)(targetTimestamp / timeBaseInSeconds / 1000.0), FFmpegFuncs.AVSEEK_FLAG_BACKWARD);
+                skipOutputUntilTime = targetTimestamp;
+                State = DecoderState.Ready;
+            });
         }
 
         /// <summary>
@@ -263,51 +235,11 @@ namespace osu.Framework.Graphics.Video
         /// <returns>The frames that have been decoded up until the point in time this method was called.</returns>
         public IEnumerable<DecodedFrame> GetDecodedFrames()
         {
-            var frames = new List<DecodedFrame>(Volatile.Read(ref pendingFrameCount));
-
+            var frames = new List<DecodedFrame>(decodedFrames.Count);
             while (decodedFrames.TryDequeue(out var df))
-            {
-                Interlocked.Decrement(ref pendingFrameCount);
                 frames.Add(df);
-            }
-
-            // Let the decoding thread know that it may continue filling the buffer.
-            if (frames.Count > 0)
-                signalWorkAvailable();
 
             return frames;
-        }
-
-        private void signalWorkAvailable()
-        {
-            if (!isDisposed)
-                workAvailable.Set();
-        }
-
-        private bool applyPendingSeek(AVPacket* packet)
-        {
-            double targetTimestamp;
-
-            lock (seekLock)
-            {
-                if (seekRequested == 0)
-                    return false;
-
-                targetTimestamp = pendingSeekTime;
-                Volatile.Write(ref seekRequested, 0);
-            }
-
-            // Drop any packet retained from before the seek, as its data belongs to the previous position.
-            if (packet->buf != null)
-                ffmpeg.av_packet_unref(packet);
-
-            ffmpeg.avcodec_flush_buffers(codecContext);
-            ffmpeg.av_seek_frame(formatContext, stream->index, (long)(targetTimestamp / timeBaseInSeconds / 1000.0), FFmpegFuncs.AVSEEK_FLAG_BACKWARD);
-
-            skipOutputUntilTime = targetTimestamp;
-            State = DecoderState.Ready;
-
-            return true;
         }
 
         // https://en.wikipedia.org/wiki/YCbCr
@@ -387,15 +319,14 @@ namespace osu.Framework.Graphics.Video
         // sets up libavformat state: creates the AVFormatContext, the frames, etc. to start decoding, but does not actually start the decodingLoop
         private void prepareDecoding()
         {
+            const int context_buffer_size = 4096;
             readPacketCallback = readPacket;
             seekCallback = streamSeekCallbacks;
             // we shouldn't keep a reference to this buffer as it can be freed and replaced by the native libs themselves.
             // https://ffmpeg.org/doxygen/4.1/aviobuf_8c.html#a853f5149136a27ffba3207d8520172a5
-            byte* contextBuffer = (byte*)ffmpeg.av_malloc(io_buffer_size);
+            byte* contextBuffer = (byte*)ffmpeg.av_malloc(context_buffer_size);
 
-            // a larger IO buffer significantly reduces the amount of read callbacks (and syscalls) required
-            // when demuxing, which is the bulk of the work done while opening and seeking long videos.
-            ioContext = ffmpeg.avio_alloc_context(contextBuffer, io_buffer_size, 0, (void*)handle.Handle, readPacketCallback, null, seekCallback);
+            ioContext = ffmpeg.avio_alloc_context(contextBuffer, context_buffer_size, 0, (void*)handle.Handle, readPacketCallback, null, seekCallback);
 
             var fcPtr = ffmpeg.avformat_alloc_context();
             formatContext = fcPtr;
@@ -407,9 +338,6 @@ namespace osu.Framework.Graphics.Video
             ffmpeg.av_dict_set?.Invoke(&options, "ignore_editlist", "1", 0);
             int openInputResult = ffmpeg.avformat_open_input(&fcPtr, "pipe:", null, &options);
             ffmpeg.av_dict_free?.Invoke(&options);
-
-            // `avformat_open_input` may free the context on failure, so always take back the pointer it assigns.
-            formatContext = fcPtr;
 
             inputOpened = openInputResult >= 0;
             if (!inputOpened)
@@ -428,10 +356,8 @@ namespace osu.Framework.Graphics.Video
 
             if (stream->duration > 0)
                 Duration = stream->duration * timeBaseInSeconds * 1000.0;
-            else if (formatContext->duration > 0)
-                Duration = formatContext->duration / (double)FFmpegFuncs.AV_TIME_BASE * 1000.0;
             else
-                Duration = 0;
+                Duration = formatContext->duration / (double)FFmpegFuncs.AV_TIME_BASE * 1000.0;
         }
 
         private void recreateCodecContext()
@@ -468,13 +394,6 @@ namespace osu.Framework.Graphics.Video
                     Logger.Log($"Couldn't copy codec parameters from {decoder.Name}: {getErrorMessage(paramCopyResult)}");
                     continue;
                 }
-
-                // libavcodec defaults to decoding on a single thread. Allowing it to use every available core
-                // noticeably improves throughput, especially for high resolution videos and seek catch-up
-                // (where many frames have to be decoded before the requested position is reached).
-                // hardware decoders do their own threading and must not be touched here.
-                if (hwDeviceType == AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
-                    codecContext->thread_count = 0;
 
                 // initialize hardware decode context.
                 if (hwDeviceType != AVHWDeviceType.AV_HWDEVICE_TYPE_NONE)
@@ -513,45 +432,25 @@ namespace osu.Framework.Graphics.Video
             var packet = ffmpeg.av_packet_alloc();
             var receiveFrame = ffmpeg.av_frame_alloc();
 
-            // Wake the loop immediately when cancellation is requested, so stopping never waits for a timeout.
-            using var cancellationRegistration = cancellationToken.Register(() => workAvailable.Set());
+            const int max_pending_frames = 3;
 
             try
             {
                 while (!cancellationToken.IsCancellationRequested)
                 {
-                    while (decoderCommands.TryDequeue(out var cmd))
-                    {
-                        if (cancellationToken.IsCancellationRequested)
-                            return;
-
-                        cmd();
-
-                        // A command may recreate the codec context (e.g. when hardware decoding settings change),
-                        // in which case any packet retained from before must not be sent to the new context.
-                        if (packet->buf != null)
-                            ffmpeg.av_packet_unref(packet);
-                    }
-
-                    // Apply any requested seek before doing more work, so it is applied to the current codec context.
-                    // Only the most recent target is kept, so scrubbing quickly through a long video never queues up
-                    // a series of expensive and immediately outdated seeks.
-                    applyPendingSeek(packet);
-
                     switch (State)
                     {
                         case DecoderState.Ready:
                         case DecoderState.Running:
-                            if (Volatile.Read(ref pendingFrameCount) < max_pending_frames)
+                            if (decodedFrames.Count < max_pending_frames)
                             {
                                 decodeNextFrame(packet, receiveFrame);
                             }
                             else
                             {
-                                // Wait until existing buffers are consumed instead of polling, which wastes CPU
-                                // and can delay the next seek or stop request.
+                                // wait until existing buffers are consumed.
                                 State = DecoderState.Ready;
-                                waitForWork();
+                                Thread.Sleep(1);
                             }
 
                             break;
@@ -559,12 +458,21 @@ namespace osu.Framework.Graphics.Video
                         case DecoderState.EndOfStream:
                             // While at the end of the stream, avoid attempting to read further as this comes with a non-negligible overhead.
                             // A Seek() operation will trigger a state change, allowing decoding to potentially start again.
-                            waitForWork();
+                            Thread.Sleep(50);
                             break;
 
                         default:
                             Debug.Fail($"Video decoder should never be in a \"{State}\" state during decode.");
                             return;
+                    }
+
+                    while (!decoderCommands.IsEmpty)
+                    {
+                        if (cancellationToken.IsCancellationRequested)
+                            return;
+
+                        if (decoderCommands.TryDequeue(out var cmd))
+                            cmd();
                     }
                 }
             }
@@ -581,12 +489,6 @@ namespace osu.Framework.Graphics.Video
                 if (State != DecoderState.Faulted)
                     State = DecoderState.Stopped;
             }
-        }
-
-        private void waitForWork()
-        {
-            // A timeout guarantees that a missed signal can never stall decoding permanently.
-            workAvailable.WaitOne(wait_timeout_ms);
         }
 
         private void decodeNextFrame(AVPacket* packet, AVFrame* receiveFrame)
@@ -738,9 +640,6 @@ namespace osu.Framework.Graphics.Video
 
                 // We do not support videos with transparency at this point, so the upload's opacity as well as the texture's opacity is always opaque.
                 tex.SetData(upload, Opacity.Opaque);
-
-                // Count the frame before publishing it, so a consumer can never observe the frame before it is accounted for.
-                Interlocked.Increment(ref pendingFrameCount);
                 decodedFrames.Enqueue(new DecodedFrame { Time = frameTime, Texture = tex });
             }
         }
@@ -971,13 +870,6 @@ namespace osu.Framework.Graphics.Video
             isDisposed = true;
 
             decoderCommands.Clear();
-
-            lock (seekLock)
-                Volatile.Write(ref seekRequested, 0);
-
-            // Wake a decoding thread that is waiting for buffer space or at the end of the stream
-            // so it can observe the cancellation immediately.
-            workAvailable.Set();
 
             StopDecodingAsync().ContinueWith(_ =>
             {

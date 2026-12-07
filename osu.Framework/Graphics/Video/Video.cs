@@ -63,12 +63,6 @@ namespace osu.Framework.Graphics.Video
         private DecodedFrame lastFrame;
         private bool lastFrameShown;
 
-        // Reused to return single frames to the decoder without allocating a new array every frame.
-        private readonly DecodedFrame[] frameReturnBuffer = new DecodedFrame[1];
-
-        private int lastTextureWidth;
-        private int lastTextureHeight;
-
         /// <summary>
         /// The total number of frames processed by this instance.
         /// </summary>
@@ -163,7 +157,7 @@ namespace osu.Framework.Graphics.Video
 
             while (availableFrames.Count > 0 && checkNextFrameValid(availableFrames.Peek()))
             {
-                returnLastFrame();
+                if (lastFrame != null) decoder.ReturnFrames(new[] { lastFrame });
                 lastFrame = availableFrames.Dequeue();
                 lastFrameShown = false;
             }
@@ -176,16 +170,7 @@ namespace osu.Framework.Graphics.Video
                 if (tex?.UploadComplete ?? false)
                 {
                     Sprite.Texture = tex;
-
-                    // The display size can only change when the frame dimensions change, so there's no need
-                    // to invalidate the layout every single frame.
-                    if (tex.Width != lastTextureWidth || tex.Height != lastTextureHeight)
-                    {
-                        lastTextureWidth = tex.Width;
-                        lastTextureHeight = tex.Height;
-                        UpdateSizing();
-                    }
-
+                    UpdateSizing();
                     lastFrameShown = true;
                 }
             }
@@ -207,17 +192,6 @@ namespace osu.Framework.Graphics.Video
                 decoder.ReturnFrames(availableFrames);
                 availableFrames.Clear();
             }
-        }
-
-        private void returnLastFrame()
-        {
-            if (lastFrame == null)
-                return;
-
-            frameReturnBuffer[0] = lastFrame;
-            decoder.ReturnFrames(frameReturnBuffer);
-            frameReturnBuffer[0] = null;
-            lastFrame = null;
         }
 
         private bool checkNextFrameValid(DecodedFrame frame)
@@ -243,20 +217,12 @@ namespace osu.Framework.Graphics.Video
                 decoder.ReturnFrames(availableFrames);
                 availableFrames.Clear();
 
-                // Return the currently displayed frame as well, otherwise its texture would never make it back
-                // into the decoder's texture pool and would be leaked.
-                returnLastFrame();
-
                 decoder.Dispose();
             }
             else
             {
                 foreach (var f in availableFrames)
                     f.Texture.Dispose();
-
-                availableFrames.Clear();
-                lastFrame?.Texture?.Dispose();
-                lastFrame = null;
             }
         }
 
