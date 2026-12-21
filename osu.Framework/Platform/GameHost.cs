@@ -821,8 +821,8 @@ namespace osu.Framework.Platform
                     if (Window != null)
                     {
                         Window.Update += windowUpdate;
-                        Window.Suspended += onWindowSuspended;
-                        Window.Resumed += onWindowResumed;
+                        Window.Suspended += Suspend;
+                        Window.Resumed += Resume;
                         Window.LowOnMemory += Collect;
 
                         Window.ExitRequested += OnExitRequested;
@@ -1150,20 +1150,6 @@ namespace osu.Framework.Platform
             threadRunner.Start();
             suspended = false;
         }
-
-        private void onWindowSuspended() => OnWindowSuspended();
-
-        private void onWindowResumed() => OnWindowResumed();
-
-        /// <summary>
-        /// Called when the window is suspended by its platform.
-        /// </summary>
-        protected virtual void OnWindowSuspended() => Suspend();
-
-        /// <summary>
-        /// Called when the window is resumed by its platform.
-        /// </summary>
-        protected virtual void OnWindowResumed() => Resume();
 
         private ThreadRunner threadRunner;
 

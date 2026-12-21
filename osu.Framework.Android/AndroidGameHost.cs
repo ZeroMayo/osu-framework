@@ -34,7 +34,7 @@ namespace osu.Framework.Android
         protected override void SetupConfig(IDictionary<FrameworkSetting, object> defaultOverrides)
         {
             if (!defaultOverrides.ContainsKey(FrameworkSetting.ExecutionMode))
-                defaultOverrides.Add(FrameworkSetting.ExecutionMode, ExecutionMode.MultiThreaded);
+                defaultOverrides.Add(FrameworkSetting.ExecutionMode, ExecutionMode.SingleThread);
 
             base.SetupConfig(defaultOverrides);
         }
@@ -50,17 +50,6 @@ namespace osu.Framework.Android
         public override bool CanExit => false;
 
         public override bool CanSuspendToBackground => true;
-
-        protected override void OnWindowSuspended()
-        {
-            // Android destroys or detaches the surface when the activity moves to the background.
-            // Keep update and audio threads running; DrawFrame() skips rendering until the surface returns.
-        }
-
-        protected override void OnWindowResumed()
-        {
-            // The worker threads were kept alive while the surface was unavailable.
-        }
 
         public override bool OnScreenKeyboardOverlapsGameWindow => true;
 
